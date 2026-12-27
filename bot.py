@@ -88,6 +88,7 @@ CUSTOM_EMOJI_IDS: dict[str, str] = {
     "plans": "",
     "how_to_buy": "",
     "support": "",
+    "proof": "",
     "pay": "",
     "verify": "",
     "approve": "",
@@ -99,7 +100,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "welcome_photo_id": "",
     "welcome_text": (
         "💎 <b>Welcome to VIP Store!</b>\n\n"
-        "Choose a plan below to get started. After payment verification, "
+        "Choose a service/pack below to get started. After payment verification, "
         "your complete package will be delivered directly to your DM."
     ),
     "how_to_buy_text": (
@@ -117,6 +118,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
         "Tap below to message our support team directly."
     ),
     "support_url": "https://t.me/telegram",
+    "proof_channel_url": "https://t.me/telegram",
     "upi_qr_photo_id": "",
     "upi_id": "",
 }
@@ -321,10 +323,18 @@ class Database:
                     name TEXT NOT NULL,
                     price REAL NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
+                    photo_id TEXT NOT NULL DEFAULT '',
                     is_active INTEGER NOT NULL DEFAULT 1
                 );
                 """
             )
+            # Safe migration for existing databases created before per-pack photos
+            plan_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(plans);").fetchall()
+            }
+            if "photo_id" not in plan_cols:
+                conn.execute("ALTER TABLE plans ADD COLUMN photo_id TEXT NOT NULL DEFAULT '';")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS plan_items (
@@ -469,7 +479,7 @@ class Database:
             return dict(row) if row else None
 
     def update_plan_field(self, plan_id: int, field: str, value: Any) -> bool:
-        if field not in {"name", "price", "description", "is_active"}:
+        if field not in {"name", "price", "description", "photo_id", "is_active"}:
             raise ValueError(f"Invalid plan field: {field}")
         with self._lock, self._connect() as conn:
             cur = conn.execute(f"UPDATE plans SET {field} = ? WHERE id = ?;", (value, plan_id))
@@ -718,24 +728,34 @@ def _column(*buttons: InlineKeyboardButton) -> InlineKeyboardMarkup:
 
 
 # -- User Keyboards ---------------------------------------------------------
-def welcome_keyboard() -> InlineKeyboardMarkup:
-    return _column(
-        _btn("💎 Choose a Plan", callback_data="user:plans", style="primary", emoji_key="plans"),
-        _btn("🔖 How to Buy", callback_data="user:how_to_buy", style="primary", emoji_key="how_to_buy"),
-        _btn("🚨 Support", callback_data="user:support", style="primary", emoji_key="support"),
-    )
-
-
-def plans_keyboard(plans: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+def welcome_keyboard(
+    plans: list[dict[str, Any]], proof_channel_url: str = ""
+) -> InlineKeyboardMarkup:
+    """Main /start screen: active services/packs directly above utility buttons."""
     buttons = [
         _btn(
             f"💎 {p['name']} - ₹{format_price(p['price'])}",
             callback_data=f"user:plan:{p['id']}",
             style="primary",
+            emoji_key="plans",
         )
         for p in plans
     ]
-    buttons.append(_btn("🔙 Back", callback_data="user:start", style="primary", emoji_key="back"))
+    buttons.append(
+        _btn("🔖 How to Buy", callback_data="user:how_to_buy", style="primary", emoji_key="how_to_buy")
+    )
+    buttons.append(
+        _btn("🚨 Support", callback_data="user:support", style="primary", emoji_key="support")
+    )
+    if is_valid_telegram_url(proof_channel_url):
+        buttons.append(
+            _btn(
+                "📢 Proof Channel",
+                url=proof_channel_url.strip(),
+                style="primary",
+                emoji_key="proof",
+            )
+        )
     return _column(*buttons)
 
 
@@ -743,7 +763,7 @@ def plan_detail_keyboard(plan_id: int) -> InlineKeyboardMarkup:
     return _column(
         _btn("💳 Pay Now", callback_data=f"user:pay:{plan_id}", style="success", emoji_key="pay"),
         _btn("✅ Verify Payment", callback_data=f"user:verify:{plan_id}", style="success", emoji_key="verify"),
-        _btn("🔙 Back", callback_data="user:plans", style="primary", emoji_key="back"),
+        _btn("🔙 Back", callback_data="user:start", style="primary", emoji_key="back"),
     )
 
 
@@ -783,10 +803,7 @@ def order_rejected_keyboard(support_url: str) -> InlineKeyboardMarkup:
             _btn("💬 Contact Support", url=support_url.strip(), style="success", emoji_key="support")
         )
     buttons.append(
-        _btn("💎 Choose a Plan", callback_data="user:plans", style="primary", emoji_key="plans")
-    )
-    buttons.append(
-        _btn("🔙 Main Menu", callback_data="user:start", style="primary", emoji_key="back")
+        _btn("🔙 Back to Services", callback_data="user:start", style="primary", emoji_key="back")
     )
     return _column(*buttons)
 
@@ -845,6 +862,7 @@ def admin_payment_keyboard(has_qr: bool) -> InlineKeyboardMarkup:
 def admin_support_keyboard() -> InlineKeyboardMarkup:
     return _column(
         _btn("🔗 Update Support Link / @username", callback_data="admin:sup_url", style="success"),
+        _btn("📢 Update Proof Channel Link", callback_data="admin:proof_url", style="success"),
         _btn("💬 Update Support Text", callback_data="admin:sup_text", style="success"),
         _btn("🔖 Update How to Buy Text", callback_data="admin:htb_text", style="success"),
         _btn("🔙 Back", callback_data="admin:home", style="primary"),
@@ -852,7 +870,7 @@ def admin_support_keyboard() -> InlineKeyboardMarkup:
 
 
 def admin_plans_keyboard(plans: list[dict[str, Any]]) -> InlineKeyboardMarkup:
-    buttons = [_btn("➕ Create New Plan", callback_data="admin:plan_new", style="success")]
+    buttons = [_btn("➕ Create New Service / Pack", callback_data="admin:plan_new", style="success")]
     for p in plans:
         dot = "🟢" if p["is_active"] else "🔴"
         cnt = int(p.get("item_count", 0))
@@ -866,19 +884,30 @@ def admin_plan_detail_keyboard(plan: dict[str, Any]) -> InlineKeyboardMarkup:
     plan_id = int(plan["id"])
     cnt = int(plan.get("item_count", 0))
     is_active = bool(plan["is_active"])
-    return _column(
+    has_photo = bool((plan.get("photo_id") or "").strip())
+    buttons = [
         _btn(f"🎁 Manage Bundle Items ({cnt})", callback_data=f"admin:bundle:{plan_id}", style="primary"),
-        _btn("✏️ Edit Name", callback_data=f"admin:plan_edit:{plan_id}:name", style="primary"),
-        _btn("✏️ Edit Price", callback_data=f"admin:plan_edit:{plan_id}:price", style="primary"),
-        _btn("✏️ Edit Description", callback_data=f"admin:plan_edit:{plan_id}:desc", style="primary"),
-        _btn(
-            "🔴 Deactivate Plan" if is_active else "🟢 Activate Plan",
-            callback_data=f"admin:plan_toggle:{plan_id}",
-            style="danger" if is_active else "success",
-        ),
-        _btn("🗑️ Delete Plan", callback_data=f"admin:plan_del_ask:{plan_id}", style="danger"),
-        _btn("🔙 Back", callback_data="admin:plans", style="primary"),
+        _btn("🖼️ Set / Change Pack Photo", callback_data=f"admin:plan_photo:{plan_id}", style="success"),
+    ]
+    if has_photo:
+        buttons.append(
+            _btn("🗑️ Remove Pack Photo", callback_data=f"admin:plan_photo_rm:{plan_id}", style="danger")
+        )
+    buttons.extend(
+        [
+            _btn("✏️ Edit Name", callback_data=f"admin:plan_edit:{plan_id}:name", style="primary"),
+            _btn("✏️ Edit Price", callback_data=f"admin:plan_edit:{plan_id}:price", style="primary"),
+            _btn("✏️ Edit Description", callback_data=f"admin:plan_edit:{plan_id}:desc", style="primary"),
+            _btn(
+                "🔴 Deactivate Pack" if is_active else "🟢 Activate Pack",
+                callback_data=f"admin:plan_toggle:{plan_id}",
+                style="danger" if is_active else "success",
+            ),
+            _btn("🗑️ Delete Pack", callback_data=f"admin:plan_del_ask:{plan_id}", style="danger"),
+            _btn("🔙 Back", callback_data="admin:plans", style="primary"),
+        ]
     )
+    return _column(*buttons)
 
 
 def admin_plan_delete_confirm_keyboard(plan_id: int) -> InlineKeyboardMarkup:
@@ -1286,9 +1315,26 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
 
     # -- Shared Screen Builders ---------------------------------------------
     def show_welcome(target: Message | CallbackQuery) -> None:
-        s = db.get_settings(["welcome_photo_id", "welcome_text"])
+        s = db.get_settings(["welcome_photo_id", "welcome_text", "proof_channel_url"])
+        plans = db.list_plans(active_only=True)
         welcome_text = s["welcome_text"].strip() or "💎 Welcome to VIP Store!"
-        show_screen(bot, target, welcome_text, welcome_keyboard(), photo_id=s["welcome_photo_id"])
+        show_screen(
+            bot,
+            target,
+            welcome_text,
+            welcome_keyboard(plans, s["proof_channel_url"]),
+            photo_id=s["welcome_photo_id"],
+        )
+
+    def resolve_pack_photo(
+        plan: dict[str, Any], settings: dict[str, str], prefer_qr: bool = False
+    ) -> str:
+        pack_photo = (plan.get("photo_id") or "").strip()
+        qr_photo = (settings.get("upi_qr_photo_id") or "").strip()
+        welcome_photo = (settings.get("welcome_photo_id") or "").strip()
+        if prefer_qr:
+            return qr_photo or pack_photo or welcome_photo
+        return pack_photo or qr_photo or welcome_photo
 
     def plan_caption(plan: dict[str, Any], upi_id: str, highlight_pay: bool = False) -> str:
         name = html.escape(str(plan["name"]))
@@ -1358,8 +1404,9 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
         show_screen(bot, target, text, admin_payment_keyboard(has_qr))
 
     def show_support_settings(target: Message | CallbackQuery) -> None:
-        s = db.get_settings(["support_url", "support_text", "how_to_buy_text"])
+        s = db.get_settings(["support_url", "proof_channel_url", "support_text", "how_to_buy_text"])
         sup_url = html.escape(s["support_url"].strip() or "Not set")
+        proof_url = html.escape(s["proof_channel_url"].strip() or "Not set")
         sup_text = html.escape(s["support_text"].strip())
         htb_text = html.escape(s["how_to_buy_text"].strip())
         if len(sup_text) > 250:
@@ -1368,7 +1415,8 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             htb_text = htb_text[:347] + "..."
         text = (
             "🚨 <b>Support &amp; Info Settings</b>\n\n"
-            f"🔗 <b>Support URL:</b> {sup_url}\n\n"
+            f"🔗 <b>Support URL:</b> {sup_url}\n"
+            f"📢 <b>Proof Channel URL:</b> {proof_url}\n\n"
             f"💬 <b>Support Text:</b>\n{sup_text}\n\n"
             f"🔖 <b>How to Buy Text:</b>\n{htb_text}"
         )
@@ -1378,10 +1426,10 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
         plans = db.list_plans(active_only=False)
         text = (
             "📦 <b>Manage Plans &amp; Bundles</b>\n\n"
-            "Tap a plan to edit its details or attach bundle items "
+            "Tap a service/pack to edit its details, photo, or attached bundle items "
             "(photos, videos, documents/files, and text/links)."
             if plans
-            else "📦 <b>Manage Plans &amp; Bundles</b>\n\nNo plans created yet. Tap <b>➕ Create New Plan</b> to add your first package."
+            else "📦 <b>Manage Plans &amp; Bundles</b>\n\nNo services/packs created yet. Tap <b>➕ Create New Service / Pack</b> to add your first package."
         )
         show_screen(bot, target, text, admin_plans_keyboard(plans))
 
@@ -1389,7 +1437,7 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
         plan = db.get_plan(plan_id)
         if not plan:
             if isinstance(target, CallbackQuery):
-                safe_answer(target, "Plan not found.", alert=True)
+                safe_answer(target, "Service/pack not found.", alert=True)
             show_plans_list(target)
             return
         items = db.list_plan_items(plan_id)
@@ -1397,11 +1445,13 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
         for it in items:
             counts[it["item_type"]] = counts.get(it["item_type"], 0) + 1
         status = "🟢 Active" if plan["is_active"] else "🔴 Inactive"
+        has_photo = bool((plan.get("photo_id") or "").strip())
         desc = html.escape((plan.get("description") or "").strip()) or "<i>None</i>"
         text = (
-            f"📦 <b>Plan #{plan['id']}: {html.escape(plan['name'])}</b>\n\n"
+            f"📦 <b>Pack #{plan['id']}: {html.escape(plan['name'])}</b>\n\n"
             f"💰 <b>Price:</b> ₹{format_price(plan['price'])}\n"
             f"📌 <b>Status:</b> {status}\n"
+            f"🖼️ <b>Pack Photo:</b> {'✅ Configured' if has_photo else '❌ Not set (uses QR/Welcome fallback)'}\n"
             f"📝 <b>Description:</b> {desc}\n\n"
             f"🎁 <b>Bundle Items ({len(items)}):</b>\n"
             f"🖼️ Photos: {counts['photo']}  |  🎬 Videos: {counts['video']}\n"
@@ -1466,18 +1516,7 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
         if data == "user:plans":
             states.clear(user_id)
             safe_answer(call)
-            plans = db.list_plans(active_only=True)
-            text = (
-                "💎 <b>Choose a Plan</b>\n\n"
-                "Select a VIP package below to view its details and UPI payment instructions."
-                if plans
-                else (
-                    "💎 <b>Available Plans</b>\n\n"
-                    "No active plans are available right now. "
-                    "Please check back shortly or contact support."
-                )
-            )
-            show_screen(bot, call, text, plans_keyboard(plans))
+            show_welcome(call)
             return
 
         if data.startswith("user:plan:"):
@@ -1485,22 +1524,21 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             try:
                 plan_id = int(data.split(":")[2])
             except (IndexError, ValueError):
-                safe_answer(call, "Invalid plan.", alert=True)
+                safe_answer(call, "Invalid service/pack.", alert=True)
                 return
             plan = db.get_plan(plan_id)
             if not plan or not plan["is_active"]:
-                safe_answer(call, "This plan is no longer available.", alert=True)
-                plans = db.list_plans(active_only=True)
-                show_screen(bot, call, "💎 <b>Choose a Plan</b>\n\nPlease select an available plan.", plans_keyboard(plans))
+                safe_answer(call, "This service/pack is no longer available.", alert=True)
+                show_welcome(call)
                 return
             safe_answer(call)
-            s = db.get_settings(["upi_qr_photo_id", "upi_id"])
+            s = db.get_settings(["upi_qr_photo_id", "upi_id", "welcome_photo_id"])
             show_screen(
                 bot,
                 call,
                 plan_caption(plan, s["upi_id"], highlight_pay=False),
                 plan_detail_keyboard(plan_id),
-                photo_id=s["upi_qr_photo_id"],
+                photo_id=resolve_pack_photo(plan, s, prefer_qr=False),
             )
             return
 
@@ -1509,20 +1547,20 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             try:
                 plan_id = int(data.split(":")[2])
             except (IndexError, ValueError):
-                safe_answer(call, "Invalid plan.", alert=True)
+                safe_answer(call, "Invalid service/pack.", alert=True)
                 return
             plan = db.get_plan(plan_id)
             if not plan or not plan["is_active"]:
-                safe_answer(call, "This plan is no longer available.", alert=True)
+                safe_answer(call, "This service/pack is no longer available.", alert=True)
                 return
             safe_answer(call, "Payment details highlighted below.")
-            s = db.get_settings(["upi_qr_photo_id", "upi_id"])
+            s = db.get_settings(["upi_qr_photo_id", "upi_id", "welcome_photo_id"])
             show_screen(
                 bot,
                 call,
                 plan_caption(plan, s["upi_id"], highlight_pay=True),
                 pay_now_keyboard(plan_id),
-                photo_id=s["upi_qr_photo_id"],
+                photo_id=resolve_pack_photo(plan, s, prefer_qr=True),
             )
             return
 
@@ -1530,11 +1568,11 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             try:
                 plan_id = int(data.split(":")[2])
             except (IndexError, ValueError):
-                safe_answer(call, "Invalid plan.", alert=True)
+                safe_answer(call, "Invalid service/pack.", alert=True)
                 return
             plan = db.get_plan(plan_id)
             if not plan or not plan["is_active"]:
-                safe_answer(call, "This plan is no longer available.", alert=True)
+                safe_answer(call, "This service/pack is no longer available.", alert=True)
                 return
             states.set(user_id, "user:verify_screenshot", {"plan_id": plan_id})
             safe_answer(call)
@@ -1555,13 +1593,13 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             if plan_id:
                 plan = db.get_plan(int(plan_id))
                 if plan and plan["is_active"]:
-                    s = db.get_settings(["upi_qr_photo_id", "upi_id"])
+                    s = db.get_settings(["upi_qr_photo_id", "upi_id", "welcome_photo_id"])
                     show_screen(
                         bot,
                         call,
                         plan_caption(plan, s["upi_id"], highlight_pay=False),
                         plan_detail_keyboard(int(plan_id)),
-                        photo_id=s["upi_qr_photo_id"],
+                        photo_id=resolve_pack_photo(plan, s, prefer_qr=False),
                     )
                     return
             show_welcome(call)
@@ -1689,15 +1727,34 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             show_plan_detail(call, int(data.split(":")[2]))
             return
 
+        if data.startswith("admin:plan_photo_rm:"):
+            plan_id = int(data.split(":")[2])
+            db.update_plan_field(plan_id, "photo_id", "")
+            safe_answer(call, "Pack photo removed.")
+            show_plan_detail(call, plan_id)
+            return
+
+        if data.startswith("admin:plan_photo:"):
+            plan_id = int(data.split(":")[2])
+            states.set(user_id, "admin:plan_photo", {"plan_id": plan_id})
+            safe_answer(call)
+            show_screen(
+                bot,
+                call,
+                "🖼️ Send the photo for this <b>Service / Pack</b> now.",
+                admin_cancel_keyboard(f"admin:plan:{plan_id}"),
+            )
+            return
+
         if data.startswith("admin:plan_edit:"):
             parts = data.split(":")
             plan_id, field = int(parts[2]), parts[3]
             states.set(user_id, "admin:plan_edit_value", {"plan_id": plan_id, "field": field})
             safe_answer(call)
             prompts = {
-                "name": "✏️ Send the new <b>Plan Name</b>:",
-                "price": "✏️ Send the new <b>Plan Price in ₹</b> (e.g. <code>299</code>):",
-                "desc": "✏️ Send the new <b>Plan Description</b> (or <code>-</code> to clear):",
+                "name": "✏️ Send the new <b>Service / Pack Name</b>:",
+                "price": "✏️ Send the new <b>Price in ₹</b> (e.g. <code>299</code>):",
+                "desc": "✏️ Send the new <b>Description</b> (or <code>-</code> to clear):",
             }
             show_screen(bot, call, prompts[field], admin_cancel_keyboard(f"admin:plan:{plan_id}"))
             return
@@ -1901,6 +1958,18 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
                 call,
                 "🔗 Send your <b>Support Telegram username or link</b>.\n"
                 "Examples: <code>@YourSupport</code> or <code>https://t.me/YourSupport</code>",
+                admin_cancel_keyboard("admin:support"),
+            )
+            return
+
+        if data == "admin:proof_url":
+            states.set(user_id, "admin:proof_channel_url")
+            safe_answer(call)
+            show_screen(
+                bot,
+                call,
+                "📢 Send your <b>Proof Channel username or link</b>.\n"
+                "Examples: <code>@YourProofChannel</code> or <code>https://t.me/YourProofChannel</code>",
                 admin_cancel_keyboard("admin:support"),
             )
             return
@@ -2235,6 +2304,22 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             show_support_settings(message)
             return
 
+        if state == "admin:proof_channel_url" and message.text:
+            normalized = normalize_support_url(message.text)
+            if not normalized:
+                _send_text_safe(
+                    bot,
+                    message.chat.id,
+                    "⚠️ Invalid channel link. Try <code>@channel</code> or <code>https://t.me/channel</code>.",
+                    admin_cancel_keyboard("admin:support"),
+                )
+                return
+            db.set_setting("proof_channel_url", normalized)
+            states.clear(user_id)
+            _send_text_safe(bot, message.chat.id, f"✅ Proof Channel URL updated to {html.escape(normalized)}")
+            show_support_settings(message)
+            return
+
         if state == "admin:support_text" and message.text:
             db.set_setting("support_text", extract_html_text(message))
             states.clear(user_id)
@@ -2291,13 +2376,29 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             show_plan_detail(message, plan_id)
             return
 
+        if state == "admin:plan_photo":
+            plan_id = int(sdata["plan_id"])
+            if not message.photo:
+                _send_text_safe(
+                    bot,
+                    message.chat.id,
+                    "⚠️ Please send a valid photo image.",
+                    admin_cancel_keyboard(f"admin:plan:{plan_id}"),
+                )
+                return
+            db.update_plan_field(plan_id, "photo_id", message.photo[-1].file_id)
+            states.clear(user_id)
+            _send_text_safe(bot, message.chat.id, "✅ Pack photo updated!")
+            show_plan_detail(message, plan_id)
+            return
+
         if state == "admin:plan_edit_value" and message.text:
             plan_id = int(sdata["plan_id"])
             field = sdata["field"]
             raw = message.text.strip()
             if field == "name":
                 if not raw or len(raw) > 80:
-                    _send_text_safe(bot, message.chat.id, "⚠️ Plan name must be 1–80 characters.", admin_cancel_keyboard(f"admin:plan:{plan_id}"))
+                    _send_text_safe(bot, message.chat.id, "⚠️ Name must be 1–80 characters.", admin_cancel_keyboard(f"admin:plan:{plan_id}"))
                     return
                 db.update_plan_field(plan_id, "name", raw)
             elif field == "price":
@@ -2309,7 +2410,7 @@ def build_bot(bot_token: str, admin_id: int, db: Database) -> telebot.TeleBot:
             elif field == "desc":
                 db.update_plan_field(plan_id, "description", "" if raw == "-" else raw)
             states.clear(user_id)
-            _send_text_safe(bot, message.chat.id, "✅ Plan updated!")
+            _send_text_safe(bot, message.chat.id, "✅ Service/pack updated!")
             show_plan_detail(message, plan_id)
             return
 
