@@ -1,0 +1,6 @@
+{
+  "name": "Telegram VIP Bot Exporter",
+  "description": "Direct ZIP and file download export for the Python Telegram VIP Store Bot codebase (aiogram 3.25+ and SQLite).",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
